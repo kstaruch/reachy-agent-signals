@@ -24,6 +24,7 @@ class Presence:
     robot: str = "awake"  # the daemon wakes the robot at boot; asleep = put to sleep by us
     missed: bool = False
     retry_at: float = 0.0
+    failing: dict[str, Any] | None = None  # the current run of failed sleep/wake attempts
 
     def observe(self, state: str, now: float) -> bool:
         """A ``near``/``away`` event. True if it changed what we know."""
@@ -46,7 +47,7 @@ class Presence:
         if settings.presence.mode == "off":
             # Presence switched off: behave as without it. A robot we left asleep is
             # woken by the next reaction (reactor step 4), so forget our view of it.
-            self.robot, self.missed = "awake", False
+            self.robot, self.missed, self.failing = "awake", False, None
             return None
         if now < self.retry_at:
             return None
@@ -69,7 +70,7 @@ class Presence:
 
     def done(self, action: str) -> bool:
         """Record a finished sleep/wake. For ``WAKE``, returns (and clears) ``missed``."""
-        self.retry_at = 0.0
+        self.retry_at, self.failing = 0.0, None
         if action == SLEEP:
             self.robot = "asleep"
             return False
@@ -77,8 +78,25 @@ class Presence:
         missed, self.missed = self.missed, False
         return missed
 
-    def failed(self, now: float) -> None:
+    def failed(self, now: float, action: str = "", outcome: str = "", error: str = "") -> bool:
+        """A sleep/wake that couldn't be done; retried in RETRY s.
+
+        True when this starts a new run of failures (first one, or a different
+        action/outcome/error): only those are worth logging.
+        """
         self.retry_at = now + RETRY
+        f = self.failing
+        if f and (f["action"], f["outcome"], f["error"]) == (action, outcome, error):
+            f["attempts"] += 1
+            return False
+        self.failing = {
+            "action": action,
+            "outcome": outcome,
+            "error": error,
+            "since": now,
+            "attempts": 1,
+        }
+        return True
 
     def summary(self, settings: Settings, now: float) -> dict[str, Any]:
         mode = settings.presence.mode
@@ -91,6 +109,15 @@ class Presence:
         wake = self.next_wakeup(settings)
         if wake is not None and not self.retry_at:
             out["sleep_in"] = round(max(0.0, wake - now), 1)
+        if self.failing and mode != "off":
+            f = self.failing
+            out["failing"] = {
+                "action": f["action"],
+                "outcome": f["outcome"],
+                "error": f["error"],
+                "for": round(now - f["since"], 1),
+                "attempts": f["attempts"],
+            }
         return out
 
     def _want(self, settings: Settings, now: float) -> str | None:

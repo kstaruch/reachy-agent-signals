@@ -19,7 +19,7 @@ from . import policy
 from .daemon import DaemonClient, DaemonError, DaemonUnavailable, MoveNotFound
 from .eventlog import EventLog
 from .events import Event, now_iso
-from .presence import SLEEP, Presence
+from .presence import RETRY, SLEEP, Presence
 from .scheduler import Job, Scheduler
 from .settings import Settings, quiet_active
 
@@ -164,9 +164,7 @@ class Reactor:
                     self._presence_action(action, settings)
                 except Exception as e:  # never let the worker die
                     log.exception("presence %s failed", action)
-                    with self._cond:
-                        self._presence.failed(self._clock())
-                    self._record_presence(action, ERROR, error=str(e))
+                    self._presence_failed(action, ERROR, error=str(e))
             if job is not None:
                 try:
                     self._execute(job, settings)
@@ -246,9 +244,7 @@ class Reactor:
         try:
             lock = client.lock_status()
             if not lock.free:
-                with self._cond:
-                    self._presence.failed(self._clock())
-                self._record_presence(action, LOCKED, holder=lock.holder or lock.state)
+                self._presence_failed(action, LOCKED, holder=lock.holder or lock.state)
                 return
             if action == SLEEP:
                 if not client.wait_idle(MOVE_TIMEOUT):
@@ -257,18 +253,15 @@ class Reactor:
             else:
                 client.ensure_ready()
         except DaemonUnavailable as e:
-            with self._cond:
-                self._presence.failed(self._clock())
-            self._record_presence(action, DAEMON_DOWN, error=str(e))
+            self._presence_failed(action, DAEMON_DOWN, error=str(e))
             return
         except DaemonError as e:
-            with self._cond:
-                self._presence.failed(self._clock())
-            self._record_presence(action, ERROR, error=str(e))
+            self._presence_failed(action, ERROR, error=str(e))
             return
 
         dropped: list[tuple[Job, str]] = []
         with self._cond:
+            failing = self._presence.failing
             missed = self._presence.done(action)
             if action == SLEEP:
                 dropped = self._sched.drop_all(ASLEEP)
@@ -282,7 +275,18 @@ class Reactor:
             self._cond.notify_all()
         for job, reason in dropped:
             self._record(job, reason)
-        self._record_presence(action, DONE, **({"missed": missed} if action != SLEEP else {}))
+        extra: dict[str, Any] = {"missed": missed} if action != SLEEP else {}
+        if failing:
+            extra["after_failures"] = failing["attempts"]
+        self._record_presence(action, DONE, **extra)
+
+    def _presence_failed(self, action: str, outcome: str, **extra: Any) -> None:
+        """Retry later; log and record only the first failure of a run (status shows the rest)."""
+        error = str(extra.get("error") or extra.get("holder") or "")
+        with self._cond:
+            new = self._presence.failed(self._clock(), action, outcome, error)
+        if new:
+            self._record_presence(action, outcome, **extra, retrying_every=f"{RETRY:.0f}s")
 
     def _wait(self, client: DaemonClient, uuid: str, job: Job, settings: Settings) -> str:
         """Wait for the move to finish; stop it if a higher-priority job arrives."""

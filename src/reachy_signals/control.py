@@ -177,7 +177,22 @@ def _presence_line(p: dict[str, Any] | None) -> str:
         parts.append(f"sleeps in {p['sleep_in']:.0f}s")
     if p.get("missed"):
         parts.append("missed something")
-    return ", ".join(parts)
+    line = ", ".join(parts)
+    f = p.get("failing")
+    if f:
+        line += (
+            f"\n           can't {f['action']}: {f['outcome']} for {_ago(f['for'])}"
+            f" ({f['attempts']} tries): {f['error']}"
+        )
+    return line
+
+
+def _ago(seconds: float) -> str:
+    if seconds < 90:
+        return f"{seconds:.0f}s"
+    if seconds < 5400:
+        return f"{seconds / 60:.0f} min"
+    return f"{seconds / 3600:.1f} h"
 
 
 def _quiet_line(q: dict[str, Any]) -> str:
@@ -248,6 +263,15 @@ def _sources_line(sources: dict[str, str]) -> str:
 def _robot_line(r: dict[str, Any], presence: dict[str, Any] | None = None) -> str:
     if not r.get("reachable"):
         return f"daemon not reachable at {r['daemon_url']}"
+    state = r.get("state")
+    if state and state != "running":
+        # The daemon's backend has stopped (e.g. lost the motors): nothing moves until
+        # the daemon restarts. It doesn't recover by itself.
+        why = f": {r['error']}" if r.get("error") else ""
+        line = f"daemon {state}{why}  daemon {r.get('version')}"
+        if state == "error":
+            line += "\n           nothing can move; restart the daemon once the cause is fixed"
+        return line
     parts = []
     if r.get("simulation"):
         parts.append("simulation")

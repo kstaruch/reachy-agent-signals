@@ -1,4 +1,3 @@
-
 """Static checks on the Claude Code plugin files (docs/spec.md → Claude Code plugin)."""
 
 import json

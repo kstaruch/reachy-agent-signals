@@ -175,6 +175,7 @@ def robot_state(daemon_url: str) -> dict[str, Any]:
         "daemon_url": daemon_url,
         "version": st.get("version"),
         "state": st.get("state"),
+        "error": st.get("error") or backend.get("error"),
         "simulation": bool(st.get("simulation_enabled") or st.get("mockup_sim_enabled")),
         "motors": backend.get("motor_control_mode"),
         "lock": lock.state,

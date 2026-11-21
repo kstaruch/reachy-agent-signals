@@ -236,6 +236,29 @@ def test_presence_retries_after_failure():
     assert p.due(s, 40) == SLEEP
 
 
+def test_presence_failures_count_as_one_run():
+    s, p = pset("asleep"), Presence()
+    assert p.failed(10, SLEEP, "error", "backend down") is True
+    assert p.failed(40, SLEEP, "error", "backend down") is False
+    assert p.failed(70, SLEEP, "error", "backend down") is False
+    assert p.summary(s, 100)["failing"] == {
+        "action": SLEEP,
+        "outcome": "error",
+        "error": "backend down",
+        "for": 90.0,
+        "attempts": 3,
+    }
+    assert p.failed(100, SLEEP, "daemon-unavailable", "refused") is True  # a new run
+    p.done(SLEEP)
+    assert "failing" not in p.summary(s, 110)
+
+
+def test_presence_off_forgets_failures():
+    p = Presence()
+    p.failed(10, SLEEP, "error", "x")
+    assert p.due(pset("off"), 20) is None and p.failing is None
+
+
 def test_presence_summary():
     s, p = pset(), Presence()
     p.observe("away", 0)
@@ -257,6 +280,37 @@ def test_status_lines():
     robot = {"reachable": True, "motors": "disabled", "lock": "free", "version": "1.14.0"}
     assert "asleep (presence)" in _robot_line(robot, {"mode": "auto", "robot": "asleep"})
     assert "the next reaction wakes it" in _robot_line(robot, {"mode": "off", "robot": "awake"})
+
+
+def test_status_lines_show_failures():
+    line = _presence_line(
+        {
+            "mode": "auto",
+            "phone": "away",
+            "robot": "awake",
+            "missed": False,
+            "failing": {
+                "action": "sleep",
+                "outcome": "error",
+                "error": "HTTP 503",
+                "for": 600.0,
+                "attempts": 21,
+            },
+        }
+    )
+    assert line.endswith("can't sleep: error for 10 min (21 tries): HTTP 503")
+    robot = {
+        "reachable": True,
+        "state": "error",
+        "error": "Motor communication error!",
+        "motors": None,
+        "lock": "free",
+        "version": "1.14.0",
+    }
+    line = _robot_line(robot, {"mode": "auto", "robot": "awake"})
+    assert line.startswith("daemon error: Motor communication error!")
+    assert "restart the daemon" in line and "the next reaction wakes it" not in line
+    assert "restart" not in _robot_line(robot | {"state": "starting", "error": None})
 
 
 # --- reactor end to end (fake daemon) ---------------------------------------------
@@ -473,3 +527,19 @@ def test_bridge_settings_change_presence(bridge_with_reactor):
     assert summary["presence"]["mode"] == "asleep"
     with pytest.raises(SettingsError):
         bridge.change_settings({"presence": "sometimes"})
+
+
+def test_failed_sleep_logged_once_then_recovery(make, monkeypatch):
+    monkeypatch.setattr("reachy_signals.presence.RETRY", 0.1)
+    fake, factory = make
+    fake.lock = {"state": "local_app", "holder_name": "some app"}
+    r, log, _ = factory()
+    phone(r, "away")
+    assert until(lambda: (r.status()["presence"].get("failing") or {}).get("attempts", 0) >= 3)
+    failures = [x for x in records(log, "presence") if x["outcome"] != "done"]
+    assert len(failures) == 1 and failures[0]["outcome"] == "locked"
+    fake.lock = {"state": "free", "holder_name": None}
+    assert until(lambda: r.asleep())
+    done = records(log, "presence")[-1]
+    assert done["outcome"] == "done" and done["after_failures"] >= 3
+    assert "failing" not in r.status()["presence"]
