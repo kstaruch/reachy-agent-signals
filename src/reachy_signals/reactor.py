@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import random
+import subprocess
 import threading
 import time
 from collections.abc import Callable
@@ -22,6 +23,7 @@ from .events import Event, now_iso
 from .presence import RETRY, SLEEP, Presence
 from .scheduler import Job, Scheduler
 from .settings import Settings, quiet_active
+from .watchdog import COMMAND_TIMEOUT, RECOVERED, RESTART, Watchdog
 
 log = logging.getLogger(__name__)
 
@@ -37,7 +39,17 @@ DAEMON_DOWN = "daemon-unavailable"
 UNKNOWN_MOVE = "unknown-move"
 ERROR = "error"
 ASLEEP = policy.ASLEEP  # presence has the robot asleep: not played, maybe `missed` later
-DONE = "done"  # a presence sleep/wake that happened
+DONE = "done"  # a presence sleep/wake, or a watchdog restart, that happened
+
+# Runs the watchdog's restart command: (argv, timeout) -> (exit code, output).
+Runner = Callable[[list[str], float], tuple[int, str]]
+
+
+def run_command(argv: list[str], timeout: float) -> tuple[int, str]:
+    """No shell (D4: the same on macOS, Windows and Linux). Raises OSError or
+    subprocess.TimeoutExpired."""
+    p = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, check=False)
+    return p.returncode, (p.stdout + p.stderr).strip()[-500:]
 
 
 class Reactor:
@@ -48,6 +60,7 @@ class Reactor:
         clock: Callable[[], float] = time.monotonic,
         rng: random.Random | None = None,
         client_factory: Callable[[str], DaemonClient] = DaemonClient,
+        runner: Runner = run_command,
     ) -> None:
         self._settings = settings
         self._log = event_log
@@ -57,6 +70,8 @@ class Reactor:
         self._clients: dict[str, DaemonClient] = {}
         self._sched = Scheduler()
         self._presence = Presence()
+        self._watchdog = Watchdog()
+        self._runner = runner
         self._cond = threading.Condition()
         self._stopping = False
         self._thread: threading.Thread | None = None
@@ -131,6 +146,7 @@ class Reactor:
                 "pending": [j.kind for j in self._sched.pending],
                 "blocked_sessions": self._sched.blocked_sessions(now),
                 "presence": self._presence.summary(self._settings(), now),
+                "watchdog": self._watchdog.summary(self._settings(), now),
             }
 
     # --- worker -------------------------------------------------------------
@@ -142,14 +158,17 @@ class Reactor:
                     return
                 settings = self._settings()
                 now = self._clock()
-                action = self._presence.due(settings, now)
-                job, dropped = (None, []) if action else self._sched.pop(settings, now)
-                if action is None and job is None:
+                # The watchdog goes first: while the daemon is in error nothing else works.
+                check = self._watchdog.due(settings, now)
+                action = None if check else self._presence.due(settings, now)
+                job, dropped = (None, []) if check or action else self._sched.pop(settings, now)
+                if not check and action is None and job is None:
                     wakes = [
                         w
                         for w in (
                             self._sched.next_wakeup(settings),
                             self._presence.next_wakeup(settings),
+                            self._watchdog.next_wakeup(settings),
                         )
                         if w is not None
                     ]
@@ -159,6 +178,11 @@ class Reactor:
                         self._cond.wait(timeout)
             for d, reason in dropped:
                 self._record(d, reason)
+            if check:
+                try:
+                    self._watchdog_check(settings)
+                except Exception:  # never let the worker die
+                    log.exception("watchdog check failed")
             if action is not None:
                 try:
                     self._presence_action(action, settings)
@@ -279,6 +303,76 @@ class Reactor:
         if failing:
             extra["after_failures"] = failing["attempts"]
         self._record_presence(action, DONE, **extra)
+
+    def _watchdog_check(self, settings: Settings) -> None:
+        """Check the daemon; restart it if it has been in error long enough (D12).
+
+        Runs on the worker thread, so no gesture or sleep/wake overlaps a restart.
+        """
+        client = self._client(settings.bridge.daemon_url)
+        try:
+            st = client.status()
+            state = st.get("state")
+            error = str(st.get("error") or (st.get("backend_status") or {}).get("error") or "")
+        except DaemonError:
+            state, error = None, ""  # unreachable: not the watchdog's case
+        with self._cond:
+            outcome = self._watchdog.observe(state, error, settings, self._clock())
+            if outcome == RECOVERED:
+                # The restarted daemon has woken the robot: presence starts afresh
+                # and puts it back to sleep if it should be.
+                self._presence.daemon_restarted()
+                self._cond.notify_all()
+        if outcome == RECOVERED:
+            log.info("watchdog: daemon running again")
+        if outcome != RESTART:
+            return
+        argv = list(settings.watchdog.restart_command)
+        extra: dict[str, Any] = {"daemon_error": error}
+        try:
+            # A restart moves the robot. Leave it alone while an app holds it.
+            lock = client.lock_status()
+            if not lock.free:
+                self._watchdog_done(settings, LOCKED, holder=lock.holder or lock.state, **extra)
+                return
+        except DaemonError:
+            pass  # an errored daemon may not answer this; the error is the reason to restart
+        log.warning("watchdog: daemon in error (%s), running %s", error, argv)
+        try:
+            code, output = self._runner(argv, COMMAND_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            self._watchdog_done(
+                settings, ERROR, error=f"timed out after {COMMAND_TIMEOUT:.0f}s", **extra
+            )
+            return
+        except OSError as e:
+            self._watchdog_done(settings, ERROR, error=f"can't run {argv[0]!r}: {e}", **extra)
+            return
+        if code != 0:
+            self._watchdog_done(settings, ERROR, error=f"exit code {code}", output=output, **extra)
+            return
+        self._watchdog_done(settings, DONE, **extra)
+
+    def _watchdog_done(self, settings: Settings, outcome: str, **extra: Any) -> None:
+        with self._cond:
+            self._watchdog.restarted(settings, self._clock(), outcome, **extra)
+            attempt = self._watchdog.attempts
+        self._log.append(
+            {
+                "received": now_iso(),
+                "kind": "watchdog",
+                "action": "restart",
+                "outcome": outcome,
+                "attempt": attempt,
+                **extra,
+            }
+        )
+        log.log(
+            logging.INFO if outcome == DONE else logging.WARNING,
+            "watchdog restart -> %s %s",
+            outcome,
+            " ".join(f"{k}={v}" for k, v in extra.items()),
+        )
 
     def _presence_failed(self, action: str, outcome: str, **extra: Any) -> None:
         """Retry later; log and record only the first failure of a run (status shows the rest)."""

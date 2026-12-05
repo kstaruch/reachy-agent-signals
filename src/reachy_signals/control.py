@@ -236,7 +236,9 @@ def status(as_json: bool = False) -> int:
     print(f"quiet:     {_quiet_line(s['quiet'])}")
     print(f"sources:   {_sources_line(s['sources'])}")
     print(f"presence:  {_presence_line(st.get('presence'))}")
-    print(f"robot:     {_robot_line(st['robot'], st.get('presence'))}")
+    print(f"robot:     {_robot_line(st['robot'], st.get('presence'), st.get('watchdog'))}")
+    if st.get("watchdog") is not None:
+        print(f"watchdog:  {_watchdog_line(st['watchdog'])}")
     if st.get("playing"):
         p = st["playing"]
         print(f"playing:   {p['move']} ({p['kind']})")
@@ -260,7 +262,34 @@ def _sources_line(sources: dict[str, str]) -> str:
     return ", ".join(f"{k} {v}" for k, v in sources.items())
 
 
-def _robot_line(r: dict[str, Any], presence: dict[str, Any] | None = None) -> str:
+def _watchdog_line(w: dict[str, Any]) -> str:
+    """``w`` is the ``watchdog`` part of the bridge's /status."""
+    if w.get("enabled"):
+        if "error_for" in w:
+            line = f"daemon in error for {_ago(w['error_for'])}"
+            if w.get("restart_in"):
+                line += f", restart in {_ago(w['restart_in'])}"
+            elif "restart_in" in w:
+                line += ", restarting at the next check"
+        else:
+            line = "on"
+    else:
+        line = "off  (set watchdog.restart_command in the bridge's settings file)"
+    last = w.get("last")
+    if last:
+        why = last.get("error") or last.get("holder") or ""
+        line += (
+            f"\n           last restart {_ago(last['ago'])} ago: {last['outcome']}"
+            f"{f' ({why})' if why else ''}"
+        )
+    return line
+
+
+def _robot_line(
+    r: dict[str, Any],
+    presence: dict[str, Any] | None = None,
+    watchdog: dict[str, Any] | None = None,
+) -> str:
     if not r.get("reachable"):
         return f"daemon not reachable at {r['daemon_url']}"
     state = r.get("state")
@@ -270,7 +299,10 @@ def _robot_line(r: dict[str, Any], presence: dict[str, Any] | None = None) -> st
         why = f": {r['error']}" if r.get("error") else ""
         line = f"daemon {state}{why}  daemon {r.get('version')}"
         if state == "error":
-            line += "\n           nothing can move; restart the daemon once the cause is fixed"
+            if watchdog and watchdog.get("enabled"):
+                line += "\n           nothing can move; the watchdog restarts the daemon"
+            else:
+                line += "\n           nothing can move; restart the daemon once the cause is fixed"
         return line
     parts = []
     if r.get("simulation"):

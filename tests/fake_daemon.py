@@ -3,6 +3,9 @@
 - A play while a move runs gets a uuid and is silently dropped.
 - Plays are accepted while motors aren't enabled (``played_while_disabled`` records it).
 - ``/move/stop`` needs a uuid body; an unknown uuid answers 500.
+- ``error`` set = the backend has stopped (lost the motors, seen on the Pi after a USB
+  re-enumeration): status says ``state: error`` with ``backend_status: null``, and
+  ``/motors/status`` answers 503.
 Moves last ``move_seconds`` so tests stay fast.
 """
 
@@ -39,6 +42,7 @@ class FakeDaemon:
         self.dropped: list[str] = []  # accepted but dropped because busy
         self.played_while_disabled: list[str] = []
         self.requests: list[str] = []
+        self.error: str | None = None
 
     def running(self) -> list[str]:
         with self.lock_:
@@ -73,7 +77,14 @@ class _Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:  # noqa: N802
         d = self.server.fake
         d.requests.append(f"GET {self.path}")
-        if self.path == "/api/daemon/status":
+        if self.path == "/api/daemon/status" and d.error:
+            self._send(
+                200,
+                {"state": "error", "version": "1.14.0", "backend_status": None, "error": d.error},
+            )
+        elif self.path == "/api/motors/status" and d.error:
+            self._send(503, {"detail": "Backend not running"})
+        elif self.path == "/api/daemon/status":
             self._send(
                 200,
                 {

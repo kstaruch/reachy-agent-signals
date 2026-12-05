@@ -70,3 +70,17 @@ The robot is awake only while its owner is within about 2 m: the bridge host sca
 - **The `missed` reaction is `curious1`.** Picked by the owner after the first walk-away test, which played the placeholder `inquiring1`.
 
 Rejected: Wi-Fi presence (an iPhone's Wi-Fi sleeps for minutes and says nothing about the desk); iOS Shortcuts automations (home-level, not desk-level); Tailscale online status (says the phone has internet, not where it is); queueing events while asleep and replaying them on wake.
+
+## D12 — The bridge restarts a daemon stuck in error
+
+On 2026-12-02 the robot's USB hub re-enumerated on the Pi (motors, camera and audio dropped and came back a second later). The daemon went to `state: error` ("Motor communication error!") and stayed there for 62 h, until it was restarted by hand. Its process never exited, so systemd's `Restart=on-failure` never fired, and every signal was dropped. The same disconnect happened ~15 days earlier.
+
+The bridge now runs a configured restart command when the daemon has been in `state: error` for `watchdog.after`, with exponential backoff. This reverses "the bridge never starts or stops a daemon" ([reachy-daemon.md](reachy-daemon.md)), for this one case.
+
+- **In the bridge, not a separate process.** The bridge already owns the robot (D3): its reactor thread serialises the restart with gestures and sleep/wake, checks the app lock, and must reconcile presence afterwards (a restarted daemon wakes the robot). A separate watcher couldn't do the last two.
+- **The command is a setting (D2), not built in.** How the daemon is run differs by host: systemd user service on the Pi, the desktop app on macOS. An argv list with no shell keeps it portable (D4). Empty = off, the default.
+- **File-only.** Not in `POST /settings` or the CLI: that would let any tailnet client make the bridge host run a program. Changing it means editing the file on the bridge machine.
+- **Only `state: error`.** An unreachable daemon is a stopped process (the service manager restarts it) or a deliberate stop.
+- **Backoff, no USB check.** If the robot is still unplugged, a restarted daemon comes back in error and the next restart waits longer. Checking the serial device would be Linux-specific.
+
+Rejected: a systemd timer or watchdog script on the Pi (platform-specific, can't see the app lock or reconcile presence); making the daemon exit on error (not ours to change).

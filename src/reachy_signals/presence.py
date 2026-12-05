@@ -78,6 +78,12 @@ class Presence:
         missed, self.missed = self.missed, False
         return missed
 
+    def daemon_restarted(self) -> None:
+        """The daemon was restarted (watchdog): it wakes the robot on start, and any
+        failing sleep/wake was failing because of the old daemon. Start afresh; :meth:`due`
+        puts the robot back to sleep if it should be."""
+        self.robot, self.retry_at, self.failing = "awake", 0.0, None
+
     def failed(self, now: float, action: str = "", outcome: str = "", error: str = "") -> bool:
         """A sleep/wake that couldn't be done; retried in RETRY s.
 

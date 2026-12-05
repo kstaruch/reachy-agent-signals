@@ -105,6 +105,13 @@ Restart=on-failure
 WantedBy=default.target
 ```
 
+If the daemon also runs as a systemd user service, let the bridge restart it when it loses the motors and stays in `state: error` (for example after the robot's USB drops for a moment). Add this to the settings file on the robot host; it can't be set from a client:
+
+```toml
+[watchdog]
+restart_command = ["systemctl", "--user", "restart", "reachy-daemon.service"]
+```
+
 After pulling plugin changes, update the installed copy: `claude plugin marketplace update reachy-agent-signals`, then `claude plugin update reachy-signals@reachy-agent-signals`, and start a new session. Claude Code installs the plugin from the repo's last commit, not the working tree.
 
 - While working on the plugin itself: `claude --plugin-dir ./plugin`, then `/reload-plugins` after edits. A marketplace install runs from a cached copy of the last commit.

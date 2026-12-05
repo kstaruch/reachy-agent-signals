@@ -57,3 +57,10 @@ near_rssi = -65                 # median at or above this → near   (≈ 2 m, s
 far_rssi = -70                  # median at or below this → away   (≈ 3 m)
 window = "8s"                   # median over the readings of this long
 lost_after = "30s"              # nothing heard from the phone this long → away
+
+[watchdog]                      # restart a daemon stuck in `state: error` (docs/decisions.md D12)
+restart_command = []            # the program and its arguments, run without a shell; empty = off.
+                                # Set it in this file only: no CLI or client can change it.
+                                # Linux (systemd user service): ["systemctl", "--user", "restart", "reachy-daemon.service"]
+after = "1m"                    # in error this long → restart
+max_interval = "30m"            # a restart that didn't help is retried after 2×, 4×… `after`, at most this

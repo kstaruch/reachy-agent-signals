@@ -149,10 +149,21 @@ What the bridge does, by `presence.mode`:
 - **Wake** = motors `enabled`, `wake_up`, then the `missed` reaction if the flag is set and the master switch is on, then the flag clears. Escalation doesn't restart for sessions that were blocked before the sleep: `missed` has already said it.
 - **While asleep,** an event that would have played (decision `pass`) is logged with decision `asleep` instead and never queued. If its event is in `presence.missed_events`, the `missed` flag is set. Observation events still clear blocked sessions.
 - Sleep and wake are done by the reactor thread, like every other robot move: a gesture in progress finishes first. A robot held by another app is left alone, and the bridge tries again 30 s later. So does a sleep or wake the daemon refuses or can't do. A run of identical failures is logged and recorded once; `status` shows the run (what failed, for how long, how many tries), and the `done` record that ends it carries `after_failures`.
-- `status` shows a daemon whose backend has stopped (`state: error`, e.g. it lost the motors) with the daemon's own error. The daemon doesn't recover from that by itself: it needs a restart.
+- `status` shows a daemon whose backend has stopped (`state: error`, e.g. it lost the motors) with the daemon's own error. The daemon doesn't recover from that by itself: it needs a restart, which the watchdog can do (see *Daemon watchdog*).
 - **`try` while asleep** wakes the robot for the gesture, then puts it back to sleep.
 
 Sleep and wake are written to the event log as `"kind": "presence"` records with `action` (`sleep` / `wake`) and `outcome` (`done`, `locked`, `daemon-unavailable`, `error`). The `missed` reaction is a normal `"kind": "reaction"` record with `reaction: "missed"`.
+
+## Daemon watchdog
+
+The daemon doesn't recover from losing the motors (seen when the robot's USB re-enumerated): it stays up in `state: error` and its process doesn't exit, so a service manager's restart-on-failure never fires. Why the bridge restarts it: [D12](decisions.md#d12--the-bridge-restarts-a-daemon-stuck-in-error).
+
+- **Off unless `watchdog.restart_command` is set,** in the bridge's settings file only. It's a program and its arguments, run without a shell, with a 60 s timeout. Not settable through the CLI or `POST /settings`.
+- **The reactor thread checks** `GET /api/daemon/status` every 30 s, before presence and gestures, so a restart never overlaps a move.
+- **Restart when** the daemon has reported `state: error` for `watchdog.after`. Not when it's unreachable: a stopped process is the service manager's job, or a deliberate stop. Not while another app holds the robot (outcome `locked`): a restart moves the robot.
+- **Back off:** the next restart in the same run waits `after` × 2, × 4, …, at most `watchdog.max_interval`. `state: running` ends the run.
+- **When the daemon reports `running` again** after an error run, it has been restarted and has woken the robot: by the watchdog, by hand, or by a command that timed out but still worked. Presence then forgets that it put the robot to sleep, and its failing sleep/wake run: if the robot should be asleep, it's put back to sleep. A command that exits 0 counts as `done` but changes nothing else: the next check decides.
+- Each restart is written to the event log as a `"kind": "watchdog"` record with `action: "restart"`, `outcome` (`done`, `locked`, `error`), `attempt`, `daemon_error`, and for a failed command `error` and `output`. `status` shows a `watchdog:` line: off, on, or how long the daemon has been in error and when the next restart is, plus the last restart.
 
 ## Settings
 
@@ -161,7 +172,7 @@ TOML, one file, location from `platformdirs`:
 - macOS: `~/Library/Application Support/reachy-signals/config.toml`
 - Windows: `%APPDATA%\reachy-signals\config.toml`
 
-Full sketch: [`config.example.toml`](../config.example.toml). Sections: master `enabled`, `[bridge]`, `[sources.*]` with `mode = drive | shadow | off`, `[quiet]`, `[reactions]`, `[quiet.reactions]`, `[escalation]`, `[presence]`, `[presence.detector]`. `[reactions]` and `[quiet.reactions]` also take `missed`, the reaction after waking up when something was missed.
+Full sketch: [`config.example.toml`](../config.example.toml). Sections: master `enabled`, `[bridge]`, `[sources.*]` with `mode = drive | shadow | off`, `[quiet]`, `[reactions]`, `[quiet.reactions]`, `[escalation]`, `[presence]`, `[presence.detector]`, `[watchdog]`. `[reactions]` and `[quiet.reactions]` also take `missed`, the reaction after waking up when something was missed.
 
 The bridge reloads the file on change. All control surfaces edit the file through the CLI, so there is one source of truth.
 

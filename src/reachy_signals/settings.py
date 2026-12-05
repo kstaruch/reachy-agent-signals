@@ -107,6 +107,15 @@ class PresenceSettings:
     detector: DetectorSettings = field(default_factory=DetectorSettings)
 
 
+@dataclass(frozen=True)
+class WatchdogSettings:
+    """``[watchdog]``: restart a daemon stuck in ``state: error`` (D12). File-only."""
+
+    restart_command: tuple[str, ...] = ()  # argv, run without a shell; empty = off
+    after: float = 60.0  # seconds in error before the first restart
+    max_interval: float = 1800.0  # cap on the backoff between restarts
+
+
 def _default_sources() -> Mapping[str, str]:
     return {"claude-code": "drive", "herdr": "off"}
 
@@ -120,6 +129,7 @@ class Settings:
     reactions: Reactions = field(default_factory=Reactions)
     escalation: EscalationSettings = field(default_factory=EscalationSettings)
     presence: PresenceSettings = field(default_factory=PresenceSettings)
+    watchdog: WatchdogSettings = field(default_factory=WatchdogSettings)
 
     def source_mode(self, source: str) -> str:
         """Mode for a source; sources not in the file are ``off``."""
@@ -336,10 +346,40 @@ def _presence(data: Mapping[str, Any]) -> PresenceSettings:
     )
 
 
+def _watchdog(data: Mapping[str, Any]) -> WatchdogSettings:
+    _warn_unknown(data, {"restart_command", "after", "max_interval"}, "watchdog.")
+    d = WatchdogSettings()
+    cmd = data.get("restart_command", [])
+    if not isinstance(cmd, list) or not all(isinstance(v, str) and v for v in cmd):
+        raise SettingsError(
+            "watchdog.restart_command: expected a list of strings (the program and its "
+            f'arguments, e.g. ["systemctl", "--user", "restart", "reachy-daemon"]), got {cmd!r}'
+        )
+    after, cap = data.get("after"), data.get("max_interval")
+    after_s = d.after if after is None else parse_duration(after, "watchdog.after")
+    cap_s = d.max_interval if cap is None else parse_duration(cap, "watchdog.max_interval")
+    if cap_s < after_s:
+        raise SettingsError(
+            f"watchdog.max_interval ({cap_s:.0f}s) must be at least watchdog.after ({after_s:.0f}s)"
+        )
+    return WatchdogSettings(restart_command=tuple(cmd), after=after_s, max_interval=cap_s)
+
+
 def parse(data: Mapping[str, Any]) -> Settings:
     """Build Settings from parsed TOML. Missing keys take defaults; unknown keys warn."""
     _warn_unknown(
-        data, {"enabled", "bridge", "sources", "quiet", "reactions", "escalation", "presence"}, ""
+        data,
+        {
+            "enabled",
+            "bridge",
+            "sources",
+            "quiet",
+            "reactions",
+            "escalation",
+            "presence",
+            "watchdog",
+        },
+        "",
     )
     quiet = _table(data, "quiet", "quiet")
     _warn_unknown(quiet, {"enabled", "schedule", "reactions"}, "quiet.")
@@ -351,6 +391,7 @@ def parse(data: Mapping[str, Any]) -> Settings:
         reactions=_reactions(_table(data, "reactions", "reactions"), "reactions."),
         escalation=_escalation(_table(data, "escalation", "escalation")),
         presence=_presence(_table(data, "presence", "presence")),
+        watchdog=_watchdog(_table(data, "watchdog", "watchdog")),
     )
 
 

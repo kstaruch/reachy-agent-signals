@@ -65,7 +65,7 @@ Blank sound column = not checked yet.
 
 ## Running the daemon
 
-Exactly one daemon can own the robot. The bridge only needs *a* daemon at `bridge.daemon_url`; it never starts or stops one.
+Exactly one daemon can own the robot. The bridge only needs *a* daemon at `bridge.daemon_url`; it never starts or stops one, except that its watchdog runs `watchdog.restart_command` when the daemon is stuck in `state: error` ([D12](decisions.md#d12--the-bridge-restarts-a-daemon-stuck-in-error)).
 
 > [!WARNING]
 > Starting and stopping the real daemon **moves the robot**: by default it wakes the robot on start and puts it to sleep on stop (`--wake-up-on-start`, `--goto-sleep-on-stop`). Pass `--no-wake-up-on-start` / `--no-goto-sleep-on-stop` to avoid that.
@@ -114,6 +114,17 @@ Stop it with **Ctrl+C**. Checked on 2026-11-14:
 That makes it good enough for the daemon-client and bridge tests. Point the bridge at it with `daemon_url = "http://127.0.0.1:8001/api"`.
 
 The full physics simulation is `--sim`, which needs `reachy-mini[mujoco]`; on macOS it runs as `mjpython -m reachy_mini.daemon.app.main --sim` ([quickstart](https://huggingface.co/docs/reachy_mini/SDK/quickstart)). This project doesn't need it.
+
+### Lost motors: `state: error` until restarted
+
+Seen on the Pi (Linux, daemon 1.14.0 run by a systemd user service, `--headless`), 2026-12-02 to 2026-12-05:
+
+- The robot's USB hub re-enumerated (kernel log: `USB disconnect` for all four devices, back within ~1 s; the motor serial port `/dev/ttyACM0` was recreated).
+- `GET /api/daemon/status` → `state: "error"`, `backend_status: null`, `error: "Motor communication error! Check connections and power supply."`. `GET /api/motors/status` → **503** `Backend not running`. `robot-app-lock-status` still answers (`free`).
+- The daemon **does not reconnect** once the port is back: its process had no tty open, and it stayed in error for 62 h. The process doesn't exit either, so systemd's `Restart=on-failure` never fires.
+- `systemctl --user restart reachy-daemon` recovered it in seconds: `state: running`, motors `enabled`, control loop ~50 Hz, 0 errors.
+
+The same disconnect is in the kernel log ~15 days earlier. Cause (cable, power, hub) not found yet.
 
 ### Is it running?
 

@@ -200,6 +200,13 @@ def settings_summary(s: Settings, path: Path) -> dict[str, Any]:
             "sleep_after": s.presence.sleep_after,
             "missed_events": list(s.presence.missed_events),
         },
+        # Read-only here: the command is set in the file only, never through
+        # POST /settings, so no client can make the bridge host run a program (D12).
+        "watchdog": {
+            "restart_command": list(s.watchdog.restart_command),
+            "after": s.watchdog.after,
+            "max_interval": s.watchdog.max_interval,
+        },
     }
 
 
