@@ -1,4 +1,5 @@
-"""CLI control commands: on/off, quiet, source, status, try.
+"""CLI control commands: on/off, quiet, source, presence, reaction, status, try, play,
+moves, log. The TUI (tui.py) uses the same functions and requests.
 
 Settings changes edit the file (edit.py); the bridge picks them up by hot reload.
 With ``bridge.url`` set the bridge runs on another machine: changes are sent to it
@@ -12,6 +13,7 @@ import json
 import time
 import urllib.error
 import urllib.request
+from datetime import datetime
 from typing import Any
 
 from . import edit
@@ -19,6 +21,9 @@ from .settings import BridgeSettings, SettingsError, config_path, load
 
 STATUS_TIMEOUT = 8.0  # the bridge asks the daemon, with 2 s timeouts
 TRY_TIMEOUT = 60.0  # may wait behind a long gesture, then wake the robot, then play
+MOVES_TIMEOUT = 130.0  # the bridge may download both libraries from Hugging Face first
+# `reaction` kinds: the four reaction lists, plus the reminder for a session still blocked.
+REACTION_KINDS = ("started", "done", "blocked", "missed", "escalation")
 
 
 class BridgeDown(Exception):
@@ -73,13 +78,18 @@ def _summary(s: Any) -> dict[str, Any]:
     return settings_summary(s, config_path())
 
 
-def _apply(key: str, value: Any, change: Any) -> dict[str, Any] | None:
+def apply_change(key: str, value: Any, change: Any) -> dict[str, Any]:
     """Make one settings change: in the local file, or on a remote bridge. Returns the
-    resulting settings summary, or None after printing the error."""
+    resulting settings summary. Raises SettingsError or BridgeDown."""
+    if _bridge().remote:
+        return bridge_request("/settings", {key: value})["settings"]
+    return _summary(edit.update(change))
+
+
+def _apply(key: str, value: Any, change: Any) -> dict[str, Any] | None:
+    """:func:`apply_change`, or None after printing the error."""
     try:
-        if _bridge().remote:
-            return bridge_request("/settings", {key: value})["settings"]
-        return _summary(edit.update(change))
+        return apply_change(key, value, change)
     except (SettingsError, BridgeDown) as e:
         print(f"error: {e}")
         return None
@@ -228,34 +238,45 @@ def status(as_json: bool = False) -> int:
     if as_json:
         print(json.dumps({**st, "settings_error": file_error}, indent=2))
         return 0
-    s = st["settings"]
-    counts = ", ".join(f"{k} {v}" for k, v in sorted(st.get("events", {}).items())) or "none yet"
-    where = f"  at {local.bridge.url}" if remote else ""
-    print(f"bridge:    running since {st['started_at'][11:19]} UTC{where}  (events: {counts})")
-    print(f"reactions: {'on' if s['enabled'] else 'off  (turn on: reachy-signals on)'}")
-    print(f"quiet:     {_quiet_line(s['quiet'])}")
-    print(f"sources:   {_sources_line(s['sources'])}")
-    print(f"presence:  {_presence_line(st.get('presence'))}")
-    print(f"robot:     {_robot_line(st['robot'], st.get('presence'), st.get('watchdog'))}")
-    if st.get("watchdog") is not None:
-        print(f"watchdog:  {_watchdog_line(st['watchdog'])}")
-    if st.get("playing"):
-        p = st["playing"]
-        print(f"playing:   {p['move']} ({p['kind']})")
-    blocked = st.get("blocked_sessions") or []
-    if blocked:
-        print(f"blocked:   {len(blocked)} session(s)")
-        for b in blocked:
-            esc = ", reminded" if b["escalated"] else ""
-            print(
-                f"           {b['cwd'] or b['session']}  {b['seconds']:.0f}s ({b['detail']}{esc})"
-            )
-    else:
-        print("blocked:   none")
+    for line in status_lines(st, local.bridge.url if remote else ""):
+        print(line)
     if remote:
+        s = st["settings"]
         print(f"settings:  {s['path']}  (on the bridge machine)")
     _print_settings_file(file_error)
     return 0
+
+
+def status_lines(st: dict[str, Any], url: str = "") -> list[str]:
+    """``status`` for a bridge's /status answer (also the TUI's status view). ``url``:
+    the remote bridge's address, shown when set."""
+    s = st["settings"]
+    counts = ", ".join(f"{k} {v}" for k, v in sorted(st.get("events", {}).items())) or "none yet"
+    where = f"  at {url}" if url else ""
+    lines = [
+        f"bridge:    running since {st['started_at'][11:19]} UTC{where}  (events: {counts})",
+        f"reactions: {'on' if s['enabled'] else 'off  (turn on: reachy-signals on)'}",
+        f"quiet:     {_quiet_line(s['quiet'])}",
+        f"sources:   {_sources_line(s['sources'])}",
+        f"presence:  {_presence_line(st.get('presence'))}",
+        f"robot:     {_robot_line(st['robot'], st.get('presence'), st.get('watchdog'))}",
+    ]
+    if st.get("watchdog") is not None:
+        lines.append(f"watchdog:  {_watchdog_line(st['watchdog'])}")
+    if st.get("playing"):
+        p = st["playing"]
+        lines.append(f"playing:   {p['move']} ({p['kind']})")
+    blocked = st.get("blocked_sessions") or []
+    if blocked:
+        lines.append(f"blocked:   {len(blocked)} session(s)")
+        for b in blocked:
+            esc = ", reminded" if b["escalated"] else ""
+            lines.append(
+                f"           {b['cwd'] or b['session']}  {b['seconds']:.0f}s ({b['detail']}{esc})"
+            )
+    else:
+        lines.append("blocked:   none")
+    return lines
 
 
 def _sources_line(sources: dict[str, str]) -> str:
@@ -337,22 +358,163 @@ def try_reaction(kind: str) -> int:
     except BridgeDown as e:
         print(f"error: {e}")
         return 1
-    outcome = r.get("outcome")
-    move = r.get("move")
+    return _print_outcome({**r, "reaction": r.get("reaction") or kind})
+
+
+# --- reactions, moves, preview, log --------------------------------------------
+
+
+def reaction_target(kind: str, quiet: bool) -> tuple[str, str]:
+    """(list, kind) for edit.set_reaction / POST /settings."""
+    if kind == "escalation":
+        return "escalation", "blocked"
+    return ("quiet" if quiet else "reactions"), kind
+
+
+def known_moves() -> set[str] | None:
+    """Every move name the bridge's daemon knows, or None if it can't say right now."""
+    try:
+        libs = bridge_request("/moves", timeout=MOVES_TIMEOUT)["libraries"]
+    except (BridgeDown, KeyError):
+        return None
+    return {m for names in libs.values() for m in names}
+
+
+def set_reaction(kind: str, quiet: bool, moves: list[str]) -> dict[str, Any] | None:
+    """Change one reaction list; returns the settings summary or raises SettingsError /
+    BridgeDown. A remote bridge checks the names itself; locally they're checked
+    through the bridge when it's running."""
+    list_name, k = reaction_target(kind, quiet)
+    change = edit.set_reaction(list_name, k, moves)
+    if _bridge().remote:
+        body = {"list": list_name, "kind": k, "moves": moves}
+        return bridge_request("/settings", {"reactions": body})["settings"]
+    known = known_moves()
+    unknown = sorted(set(moves) - known) if known is not None else []
+    if unknown:
+        raise SettingsError(f"not in the move libraries: {', '.join(unknown)}")
+    return _summary(edit.update(change))
+
+
+def reaction(kind: str, moves: list[str], quiet: bool = False, none: bool = False) -> int:
+    """Show one reaction list, or set it (``none`` = no reaction)."""
+    list_name, k = reaction_target(kind, quiet)
+    label = f"{'quiet ' if list_name == 'quiet' else ''}{kind}"
+    if moves or none:
+        try:
+            s = set_reaction(kind, quiet, [] if none else moves)
+        except (SettingsError, BridgeDown) as e:
+            print(f"error: {e}")
+            return 1
+    else:
+        try:
+            s = bridge_request("/status")["settings"] if _bridge().remote else _summary(load())
+        except (SettingsError, BridgeDown) as e:
+            print(f"error: {e}")
+            return 1
+    lists = s.get("reaction_lists")
+    if lists is None:
+        print("error: the bridge is an older version: update it to show reaction lists")
+        return 1
+    names = lists[list_name][k]
+    print(f"{label}: {', '.join(names) if names else '(no reaction)'}")
+    return 0
+
+
+def moves(as_json: bool = False) -> int:
+    if not as_json:
+        print("Asking the bridge for the move libraries...", flush=True)
+    try:
+        libs = bridge_request("/moves", timeout=MOVES_TIMEOUT)["libraries"]
+    except BridgeDown as e:
+        print(f"error: {e}")
+        return 1
+    if as_json:
+        print(json.dumps(libs, indent=2))
+        return 0
+    for dataset, names in libs.items():
+        print(f"\n{dataset} ({len(names)})")
+        width = max((len(n) for n in names), default=0) + 2
+        per_row = max(1, 96 // width)
+        for i in range(0, len(names), per_row):
+            print("  " + "".join(n.ljust(width) for n in names[i : i + per_row]).rstrip())
+    return 0
+
+
+def play(move: str) -> int:
+    print(f"Asking the bridge to play {move}...", flush=True)
+    try:
+        r = bridge_request("/play", {"move": move}, timeout=TRY_TIMEOUT)
+    except BridgeDown as e:
+        print(f"error: {e}")
+        return 1
+    return _print_outcome(r)
+
+
+def play_line(r: dict[str, Any]) -> str:
+    """One line for a ``try`` / ``play`` result."""
+    outcome, move = r.get("outcome"), r.get("move")
     notes = []
     if r.get("quiet"):
         notes.append("quiet reactions")
     if r.get("woke"):
         notes.append("woke the robot first")
+    if r.get("slept_again"):
+        notes.append("asleep again")
     if r.get("enabled") is False:
         notes.append("reactions are off for real events")
     note = f"  ({', '.join(notes)})" if notes else ""
     if outcome in ("played", "interrupted"):
-        print(f"{outcome}: {move} in {r.get('seconds')} s{note}")
-        return 0
+        return f"{outcome}: {move} in {r.get('seconds')} s{note}"
     if outcome == "no-reaction":
-        print(f"no reaction configured for {kind}{note}")
-        return 0
+        return f"no reaction configured for {r.get('reaction')}{note}"
     detail = r.get("holder") or r.get("error") or ""
-    print(f"{outcome}{f': {move}' if move else ''}{f' ({detail})' if detail else ''}{note}")
-    return 1
+    return f"{outcome}{f': {move}' if move else ''}{f' ({detail})' if detail else ''}{note}"
+
+
+def _print_outcome(r: dict[str, Any]) -> int:
+    print(play_line(r))
+    return 0 if r.get("outcome") in ("played", "interrupted", "no-reaction") else 1
+
+
+def log(n: int = 20, as_json: bool = False) -> int:
+    try:
+        records = bridge_request(f"/log?n={n}")["records"]
+    except BridgeDown as e:
+        print(f"error: {e}")
+        return 1
+    if as_json:
+        print(json.dumps(records, indent=2))
+        return 0
+    for r in records:
+        print(log_line(r))
+    if not records:
+        print("(no events yet)")
+    return 0
+
+
+def _local_time(iso: str | None) -> str:
+    if not iso:
+        return "--:--:--"
+    try:
+        return datetime.fromisoformat(iso.replace("Z", "+00:00")).astimezone().strftime("%H:%M:%S")
+    except ValueError:
+        return iso[11:19]
+
+
+def log_line(r: dict[str, Any]) -> str:
+    """One event-log record as a line: time, what, outcome."""
+    t = _local_time(r.get("received"))
+    kind = r.get("kind")
+    if kind == "reaction":
+        what = f"{r.get('reaction')} -> {r.get('move') or '-'}"
+        extra = f"  {r['seconds']} s" if r.get("seconds") is not None else ""
+        why = r.get("error") or r.get("holder") or ""
+        return f"{t}  reaction  {what}: {r.get('outcome')}{extra}{f'  ({why})' if why else ''}"
+    if kind in ("presence", "watchdog"):
+        why = r.get("error") or r.get("holder") or ""
+        tail = f"  ({why})" if why else ""
+        return f"{t}  {kind:<8}  {r.get('action')}: {r.get('outcome')}{tail}"
+    where = r.get("cwd") or r.get("session", "")[:8]
+    detail = f" {r['detail']}" if r.get("detail") else ""
+    return f"{t}  {r.get('source')}  {r.get('event')}{detail} -> {r.get('decision')}  {where}"

@@ -84,3 +84,12 @@ The bridge now runs a configured restart command when the daemon has been in `st
 - **Backoff, no USB check.** If the robot is still unplugged, a restarted daemon comes back in error and the next restart waits longer. Checking the serial device would be Linux-specific.
 
 Rejected: a systemd timer or watchdog script on the Pi (platform-specific, can't see the app lock or reconcile presence); making the daemon exit on error (not ours to change).
+
+## D13 — A TUI on Textual, as an optional extra
+
+A full-screen control panel (`reachy-signals tui`): status, signal-to-move assignments, the move libraries with previews, the log. It uses Textual, a new dependency, which amends D9 in one respect:
+
+- **Optional:** the `tui` extra (`reachy-agent-signals[tui]`). The bridge host and the hooks don't need it, and `emit` never imports it: it's imported only by the `tui` command. A missing Textual gets an install hint, not a traceback.
+- **Why Textual:** tables, inputs, modal dialogs, worker threads and a test pilot, on macOS, Windows and Linux (D4). Stdlib `curses` doesn't exist on Windows; prompt_toolkit would mean building the tables and live panels by hand.
+- **A client, not a second owner (D3):** everything goes through the bridge (new: `GET /moves`, `POST /play`, `GET /log`, reaction lists in `POST /settings`), and every TUI action has a CLI command too (D2).
+- **Not settable from it:** the watchdog command (D12). `POST /settings` stays a fixed list of changes, not "set any key".

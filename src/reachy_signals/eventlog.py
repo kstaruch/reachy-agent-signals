@@ -12,6 +12,7 @@ from platformdirs import user_log_dir
 
 LOG_DIR_ENV = "REACHY_SIGNALS_LOG_DIR"
 MAX_BYTES = 10_000_000  # then rotate to events.1.jsonl (one backup kept)
+TAIL_BLOCK = 64_000
 
 
 def log_dir() -> Path:
@@ -46,8 +47,29 @@ class EventLog:
         self.path.replace(self.path.with_suffix(".1.jsonl"))
 
     def tail(self, n: int = 20) -> list[dict[str, Any]]:
+        """The last ``n`` records, oldest first. Reads from the end of the file only, so
+        polling it (the TUI's log view) stays cheap on a large log."""
+        if n <= 0:
+            return []
         try:
-            lines = self.path.read_text(encoding="utf-8").splitlines()[-n:]
+            with self._lock, self.path.open("rb") as f:
+                f.seek(0, os.SEEK_END)
+                pos, data = f.tell(), b""
+                while pos > 0 and data.count(b"\n") <= n:
+                    step = min(TAIL_BLOCK, pos)
+                    pos -= step
+                    f.seek(pos)
+                    data = f.read(step) + data
         except FileNotFoundError:
             return []
-        return [json.loads(line) for line in lines if line.strip()]
+        lines = data.split(b"\n")
+        if pos > 0:
+            lines = lines[1:]  # the first one is cut off
+        out = []
+        for line in lines[-(n + 1) :]:
+            if line.strip():
+                try:
+                    out.append(json.loads(line))
+                except ValueError:
+                    continue  # a line being written right now
+        return out[-n:]

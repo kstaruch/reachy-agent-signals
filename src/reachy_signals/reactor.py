@@ -87,6 +87,15 @@ class Reactor:
         source modes (it's an explicit request) but uses quiet reactions when quiet
         mode is on, and leaves a robot held by another app alone.
         """
+        return self._manual(kind, None, timeout)
+
+    def play_move(self, move: str, timeout: float = 45.0) -> dict[str, Any]:
+        """Play one library move now (a preview) and wait for the outcome. Same rules
+        as :meth:`try_reaction`: serialised with everything else, app lock respected,
+        a sleeping robot is woken for it and put back to sleep."""
+        return self._manual("preview", move, timeout)
+
+    def _manual(self, kind: str, move: str | None, timeout: float) -> dict[str, Any]:
         done = threading.Event()
         box: dict[str, Any] = {}
 
@@ -95,10 +104,11 @@ class Reactor:
             done.set()
 
         escalation, missed = kind == "escalation", kind == "missed"
-        name = "blocked" if escalation else "done" if missed else kind
-        event = Event(source="cli", event=name, session="try", detail="try")
+        # A preview plays at `done` priority: it doesn't interrupt a blocked alert.
+        name = "blocked" if escalation else "done" if missed or move else kind
+        event = Event(source="cli", event=name, session="try", detail="preview" if move else "try")
         with self._cond:
-            self._sched.submit_manual(event, self._clock(), escalation, on_done, missed)
+            self._sched.submit_manual(event, self._clock(), escalation, on_done, missed, move)
             self._cond.notify_all()
         if not done.wait(timeout):
             return {"outcome": "timeout", "reaction": kind}
@@ -408,6 +418,8 @@ class Reactor:
     # --- helpers ------------------------------------------------------------
 
     def _reaction_names(self, job: Job, settings: Settings) -> tuple[str, ...]:
+        if job.move:
+            return (job.move,)
         quiet = quiet_active(settings, datetime.now())
         if job.missed:
             return (settings.quiet.reactions if quiet else settings.reactions).missed

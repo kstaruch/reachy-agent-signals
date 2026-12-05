@@ -20,6 +20,7 @@ A coding-agent session reaching one of three moments makes the robot react, so t
 - Claude Code plugin (hooks and a `/reachy` slash command).
 - macOS first, then verified on Windows.
 - Bridge on another machine than the agents, reached over the tailnet ([D10](decisions.md#d10--the-bridge-can-run-on-another-machine-the-tailnet-is-the-boundary)).
+- A full-screen TUI (`reachy-signals tui`, optional extra), see *CLI → TUI* ([D13](decisions.md#d13--a-tui-on-textual-as-an-optional-extra)).
 - Presence (M6): the robot sleeps while the owner's phone is away from the desk ([D11](decisions.md#d11--the-robot-sleeps-when-the-phone-isnt-at-the-desk), see *Presence* below).
 
 **Not in v1** (designed for, not built)
@@ -76,7 +77,10 @@ Bridge HTTP endpoints on `127.0.0.1:<bridge.port>`:
 - `GET /health`: liveness, counts per decision, event log path, what's playing and pending, blocked sessions.
 - `GET /status`: `/health` plus the settings in effect and robot state (daemon reachable, motor mode, app lock). Used by `reachy-signals status`.
 - `POST /try`: `{"event": "started" | "done" | "blocked" | "escalation" | "missed"}`. Plays that reaction and answers with the outcome when it's done. Used by `reachy-signals try`.
-- `POST /settings`: exactly one of `{"enabled": bool}`, `{"quiet": bool}`, `{"source": {"name": ..., "mode": ...}}`, `{"presence": "off" | "auto" | "awake" | "asleep"}`. Applies it to the bridge's own settings file with the CLI's validated, atomic edit and answers `200 {"settings": ...}` (the `settings` part of `/status`), or `422 {"error": ...}` for a bad request or an already invalid file. Used by the CLI when `bridge.url` is set.
+- `POST /settings`: exactly one of `{"enabled": bool}`, `{"quiet": bool}`, `{"source": {"name": ..., "mode": ...}}`, `{"presence": "off" | "auto" | "awake" | "asleep"}`, `{"reactions": {"list": "reactions" | "quiet" | "escalation", "kind": ..., "moves": [...]}}` (one reaction list; `escalation` has only `blocked`; move names not in the libraries are refused while the daemon can list them). Applies it to the bridge's own settings file with the CLI's validated, atomic edit and answers `200 {"settings": ...}` (the `settings` part of `/status`), or `422 {"error": ...}` for a bad request or an already invalid file. Used by the CLI when `bridge.url` is set. The answer's `settings` also has `reaction_lists` (every list: `reactions`, `quiet`, `escalation`) and `escalation_after`, and `watchdog` (read-only: the watchdog command can't be changed here).
+- `GET /moves`: `{"libraries": {"<dataset>": [move names]}}` from the daemon, cached by the bridge (the first call may download a library). `503 {"error": ...}` when the daemon can't say. Used by `reachy-signals moves` and the TUI.
+- `POST /play`: `{"move": "<name>"}`. Plays one library move now (a preview) through the reactor, with the same rules as `try`, and answers with the outcome; logged as reaction `preview`. `422` for a name not in the libraries. Used by `reachy-signals play` and the TUI.
+- `GET /log?n=50`: `{"records": [...]}`, the last `n` (at most 500) event-log records, oldest first. Read from the end of the file. Used by `reachy-signals log` and the TUI.
 
 Event log: one JSON line per event received, with the bridge's `decision`. macOS `~/Library/Logs/reachy-signals/events.jsonl`, Windows `%LOCALAPPDATA%\reachy-signals\Logs\events.jsonl`. Rotated at 10 MB, keeping one backup.
 
@@ -200,10 +204,30 @@ reachy-signals try <event>           play the configured reaction now (through t
 reachy-signals presence [<mode>]     show presence, or set presence.mode: off | auto | awake | asleep
 reachy-signals presence-watch        run the Bluetooth presence detector (Linux, bridge host)
          [--calibrate]               print live RSSI and what it would decide; post nothing
+reachy-signals reaction <kind> [<move> ...] [--quiet] [--none]
+                                     show or set the moves a signal plays; kind = started | done |
+                                     blocked | missed | escalation; --quiet = the quiet-mode list
+reachy-signals moves [--json]        the moves in the robot's libraries (through the bridge)
+reachy-signals play <move>           play one move now, to see it (through the bridge)
+reachy-signals log [-n N] [--json]   recent events and reactions (through the bridge)
+reachy-signals tui                   full-screen control panel (needs the `tui` extra)
 reachy-signals paths                 settings file and event log locations
 ```
 
 `on`, `off`, `quiet on|off`, `source` and `presence <mode>` edit the settings file with `tomlkit`, keeping comments and layout. A change is validated with the bridge's own parser before it's saved, and saved atomically, so hot reload never sees a broken file. An already invalid file is never edited: fix it by hand first. If the file doesn't exist, it's created with just the changed key. `status` and `try` exit 1 when the bridge isn't running.
+
+`reaction` edits a reaction list the same way. Move names are checked against the libraries through the bridge, when it's running; a remote bridge checks them itself.
+
+### TUI
+
+`reachy-signals tui` ([D13](decisions.md#d13--a-tui-on-textual-as-an-optional-extra)) is a thin client of the same bridge requests and settings changes as the CLI. It never talks to the daemon. Four tabs (keys `1`-`4`):
+
+- **Status**: the `status` lines, refreshed every 3 s. `o` reactions on/off, `u` quiet on/off, `m` next presence mode.
+- **Signals**: the move lists of every signal, normal and quiet, and the escalation reminder. Enter edits the selected list; `t` plays that signal's reaction (`try`).
+- **Moves**: both libraries, with a filter (`/`). Enter plays the move on the robot (`play`); `a` adds it to a signal's list.
+- **Log**: the last 200 event-log records, refreshed every 5 s.
+
+Requests run on background threads: the screen never waits for the bridge, and quitting never waits for a request. The move list is fetched once the bridge has answered `/status`. One poll of each kind at a time, and one move or settings change at a time. Against an older bridge, the tabs that need a new endpoint say so instead of failing.
 
 ## Claude Code plugin
 

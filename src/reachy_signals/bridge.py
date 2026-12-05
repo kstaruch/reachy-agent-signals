@@ -12,6 +12,7 @@ import os
 import signal
 import socketserver
 import threading
+import urllib.parse
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -32,7 +33,8 @@ MAX_BODY = 64_000
 # `/reachy status` shouldn't nod and cheer.
 CONTROL_COMMANDS = ("/reachy", "/reachy-signals:reachy")
 TRY_KINDS = ("started", "done", "blocked", "escalation", "missed")
-SETTINGS_KEYS = ("enabled", "quiet", "source", "presence")
+SETTINGS_KEYS = ("enabled", "quiet", "source", "presence", "reactions")
+LOG_MAX = 500  # most records GET /log returns
 
 
 class Bridge:
@@ -48,6 +50,8 @@ class Bridge:
         self._counts: dict[str, int] = {}
         self._control_turns: set[tuple[str, str]] = set()
         self._lock = threading.Lock()
+        self._moves: dict[str, dict[str, list[str]]] = {}  # per daemon URL
+        self._moves_lock = threading.Lock()
 
     def handle(self, event: Event) -> str:
         decision = self._control_turn(event, policy.drop_or_pass(self.watcher.current(), event))
@@ -141,6 +145,13 @@ class Bridge:
             if not isinstance(value, dict) or set(value) != {"name", "mode"}:
                 raise SettingsError('source: expected {"name": ..., "mode": ...}')
             change = edit.set_source(str(value["name"]), str(value["mode"]))
+        elif key == "reactions":
+            if not isinstance(value, dict) or set(value) != {"list", "kind", "moves"}:
+                raise SettingsError(
+                    'reactions: expected {"list": ..., "kind": ..., "moves": [...]}'
+                )
+            change = edit.set_reaction(value["list"], value["kind"], value["moves"])
+            self._check_moves(value["moves"])
         elif key == "presence":
             change = edit.set_presence(value)
         elif not isinstance(value, bool):
@@ -150,6 +161,43 @@ class Bridge:
         new = edit.update(change, self.watcher.path)
         log.info("settings changed by a client: %s = %s", key, value)
         return settings_summary(new, self.watcher.path)
+
+    def moves(self) -> dict[str, list[str]]:
+        """Move names per library, from the daemon. Cached: the first call may download
+        a library from Hugging Face. Raises DaemonError when the daemon can't say."""
+        from .daemon import DATASETS, SLOW_TIMEOUT, DaemonClient
+
+        url = self.watcher.current().bridge.daemon_url
+        with self._moves_lock:
+            if url not in self._moves:
+                client = DaemonClient(url, timeout=SLOW_TIMEOUT)
+                self._moves[url] = {d: sorted(client.list_moves(d)) for d in DATASETS}
+            return self._moves[url]
+
+    def _check_moves(self, names: Any) -> None:
+        """Refuse move names that aren't in a library. Skipped when the daemon can't
+        list them: the file still validates, and the bridge warns at startup."""
+        from .daemon import DaemonError
+
+        try:
+            known = {m for ms in self.moves().values() for m in ms}
+        except DaemonError:
+            return
+        unknown = sorted({str(n).strip() for n in names} - known)
+        if unknown:
+            raise SettingsError(f"not in the move libraries: {', '.join(unknown)}")
+
+    def play(self, move: Any) -> dict[str, Any]:
+        """Play one library move now (preview). Raises SettingsError for a bad name."""
+        if self.reactor is None:
+            raise RuntimeError("this bridge has no reactor")
+        if not isinstance(move, str) or not move.strip():
+            raise SettingsError(f"move: expected a move name, got {move!r}")
+        self._check_moves([move])
+        return self.reactor.play_move(move.strip())
+
+    def log(self, n: int) -> list[dict[str, Any]]:
+        return self.event_log.tail(max(1, min(n, LOG_MAX)))
 
     def try_reaction(self, kind: str) -> dict[str, Any]:
         if self.reactor is None:
@@ -195,6 +243,13 @@ def settings_summary(s: Settings, path: Path) -> dict[str, Any]:
         },
         "sources": dict(s.sources),
         "reactions": _reactions_dict(s.quiet.reactions if quiet_active(s) else s.reactions),
+        # Every list, for editing (the TUI): the one above is just what's in effect.
+        "reaction_lists": {
+            "reactions": _reactions_dict(s.reactions),
+            "quiet": _reactions_dict(s.quiet.reactions),
+            "escalation": {"blocked": list(s.escalation.blocked)},
+        },
+        "escalation_after": s.escalation.blocked_after,
         "presence": {
             "mode": s.presence.mode,
             "sleep_after": s.presence.sleep_after,
@@ -231,15 +286,31 @@ class _Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def do_GET(self) -> None:  # noqa: N802
-        if self.path == "/health":
+        url = urllib.parse.urlsplit(self.path)
+        if url.path == "/health":
             self._reply(HTTPStatus.OK, self.server.bridge.health())
-        elif self.path == "/status":
+        elif url.path == "/status":
             self._reply(HTTPStatus.OK, self.server.bridge.status())
+        elif url.path == "/moves":
+            from .daemon import DaemonError
+
+            try:
+                self._reply(HTTPStatus.OK, {"libraries": self.server.bridge.moves()})
+            except DaemonError as e:
+                self._reply(HTTPStatus.SERVICE_UNAVAILABLE, {"error": str(e)})
+        elif url.path == "/log":
+            query = urllib.parse.parse_qs(url.query)
+            try:
+                n = int(query.get("n", ["50"])[0])
+            except ValueError:
+                self._reply(HTTPStatus.BAD_REQUEST, {"error": "n must be a whole number"})
+                return
+            self._reply(HTTPStatus.OK, {"records": self.server.bridge.log(n)})
         else:
             self._reply(HTTPStatus.NOT_FOUND, {"error": "not found"})
 
     def do_POST(self) -> None:  # noqa: N802
-        if self.path not in ("/events", "/try", "/settings"):
+        if self.path not in ("/events", "/try", "/settings", "/play"):
             self._reply(HTTPStatus.NOT_FOUND, {"error": "not found"})
             return
         body = self._json_body()
@@ -261,6 +332,19 @@ class _Handler(BaseHTTPRequestHandler):
                 self._reply(HTTPStatus.UNPROCESSABLE_ENTITY, {"error": str(e)})
                 return
             self._reply(HTTPStatus.OK, {"settings": summary})
+            return
+        if self.path == "/play":
+            try:
+                result = self.server.bridge.play(
+                    body.get("move") if isinstance(body, dict) else None
+                )
+            except SettingsError as e:
+                self._reply(HTTPStatus.UNPROCESSABLE_ENTITY, {"error": str(e)})
+                return
+            except RuntimeError as e:
+                self._reply(HTTPStatus.SERVICE_UNAVAILABLE, {"error": str(e)})
+                return
+            self._reply(HTTPStatus.OK, result)
             return
         kind = body.get("event") if isinstance(body, dict) else None
         if kind not in TRY_KINDS:

@@ -65,7 +65,14 @@ reachy-signals on
 reachy-signals quiet on            # use [quiet.reactions]; `quiet` alone shows the state
 reachy-signals source herdr shadow # drive | shadow (log only) | off
 reachy-signals try done            # play the done reaction now (started, done, blocked, escalation)
+reachy-signals moves               # the moves in the robot's libraries
+reachy-signals play proud1         # play one move now, to see it
+reachy-signals reaction done proud1 success1   # what `done` plays (several = random pick)
+reachy-signals reaction blocked --quiet --none # no reaction for `blocked` in quiet mode
+reachy-signals log -n 50           # recent events and what the robot did
 ```
+
+Or all of it in a full-screen panel: `reachy-signals tui`. It needs the `tui` extra (Textual): from the checkout, `uv tool install --reinstall --editable ".[tui]"`. Keys `1`-`4` switch tabs (Status, Signals, Moves, Log); the footer lists the rest.
 
 In Claude Code: `/reachy on`, `/reachy off`, `/reachy quiet on`, `/reachy status` (full name `/reachy-signals:reachy`). A `/reachy` turn doesn't make the robot react.
 

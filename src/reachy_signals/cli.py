@@ -69,6 +69,26 @@ def build_parser():
     )
     watch.add_argument("-v", "--verbose", action="store_true", help="debug logging")
 
+    from .control import REACTION_KINDS
+
+    reaction = sub.add_parser(
+        "reaction", help="show or set the moves a signal plays (several = random pick)"
+    )
+    reaction.add_argument(
+        "kind", choices=REACTION_KINDS, help="escalation = still-blocked reminder"
+    )
+    reaction.add_argument("moves", nargs="*", help="move names (reachy-signals moves lists them)")
+    reaction.add_argument("--quiet", action="store_true", help="the list used in quiet mode")
+    reaction.add_argument("--none", action="store_true", help="no reaction for this signal")
+    moves = sub.add_parser("moves", help="list the moves in the robot's libraries (via the bridge)")
+    moves.add_argument("--json", action="store_true", help="machine-readable output")
+    play = sub.add_parser("play", help="play one move now to see it (via the bridge)")
+    play.add_argument("move")
+    log = sub.add_parser("log", help="recent events and reactions (via the bridge)")
+    log.add_argument("-n", type=int, default=20, help="how many records (default 20)")
+    log.add_argument("--json", action="store_true", help="machine-readable output")
+    sub.add_parser("tui", help="full-screen control panel (needs the `tui` extra)")
+
     sub.add_parser("paths", help="show the settings file and event log locations")
     return parser
 
@@ -110,6 +130,20 @@ def _paths() -> int:
     return 0
 
 
+def _tui() -> int:
+    try:
+        import textual  # noqa: F401
+    except ImportError:
+        print(
+            "The TUI needs Textual: reinstall with the `tui` extra. From the checkout:\n"
+            '  uv tool install --reinstall --editable ".[tui]"'
+        )
+        return 1
+    from .tui import run
+
+    return run()
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     if argv and argv[0] == "emit":
@@ -124,6 +158,26 @@ def main(argv: list[str] | None = None) -> int:
         return _paths()
     if args.command == "presence-watch":
         return _presence_watch(args.calibrate, args.verbose)
+    if args.command == "tui":
+        return _tui()
+    if args.command in ("reaction", "moves", "play", "log"):
+        from . import control
+
+        if args.command == "reaction":
+            if args.quiet and args.kind == "escalation":
+                print(
+                    "error: escalation has no quiet list (an empty quiet `blocked` list mutes it)"
+                )
+                return 2
+            if args.none and args.moves:
+                print("error: give move names or --none, not both")
+                return 2
+            return control.reaction(args.kind, args.moves, args.quiet, args.none)
+        if args.command == "moves":
+            return control.moves(args.json)
+        if args.command == "play":
+            return control.play(args.move)
+        return control.log(args.n, args.json)
     if args.command in ("on", "off", "quiet", "source", "status", "try", "presence"):
         from . import control
 

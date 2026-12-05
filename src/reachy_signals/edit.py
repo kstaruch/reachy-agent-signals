@@ -19,7 +19,23 @@ from tomlkit.exceptions import TOMLKitError
 from tomlkit.items import Table
 from tomlkit.toml_document import TOMLDocument
 
-from .settings import MODES, PRESENCE_MODES, Settings, SettingsError, config_path, parse
+from .settings import (
+    MODES,
+    PRESENCE_MODES,
+    REACTION_KINDS,
+    Settings,
+    SettingsError,
+    config_path,
+    parse,
+)
+
+# Reaction lists the CLI, the TUI and POST /settings may change: which list, and
+# which kinds it has. `escalation` has one: the reminder for a session still blocked.
+REACTION_LISTS = {
+    "reactions": REACTION_KINDS,
+    "quiet": REACTION_KINDS,
+    "escalation": ("blocked",),
+}
 
 HEADER = (
     "reachy-agent-signals settings. Created by the reachy-signals CLI.\n"
@@ -136,5 +152,33 @@ def set_presence(mode: object) -> Callable[[TOMLDocument], None]:
 
     def change(doc: TOMLDocument) -> None:
         _table(doc, "presence")["mode"] = mode
+
+    return change
+
+
+def set_reaction(list_name: str, kind: str, moves: object) -> Callable[[TOMLDocument], None]:
+    """Set one reaction list: ``reactions.<kind>``, ``quiet.reactions.<kind>`` or
+    ``escalation.blocked``. An empty list means no reaction. Move names aren't checked
+    here (that needs the daemon): the bridge checks them, and warns at startup."""
+    if list_name not in REACTION_LISTS:
+        raise SettingsError(
+            f"reaction list must be one of {', '.join(REACTION_LISTS)}, got {list_name!r}"
+        )
+    kinds = REACTION_LISTS[list_name]
+    if kind not in kinds:
+        raise SettingsError(f"{list_name}: kind must be one of {', '.join(kinds)}, got {kind!r}")
+    if not isinstance(moves, list | tuple) or not all(
+        isinstance(m, str) and m.strip() for m in moves
+    ):
+        raise SettingsError(f"moves: expected a list of move names, got {moves!r}")
+    names = [m.strip() for m in moves]
+
+    def change(doc: TOMLDocument) -> None:
+        if list_name == "escalation":
+            _table(doc, "escalation")["blocked"] = names
+        elif list_name == "quiet":
+            _table(_table(doc, "quiet"), "reactions")[kind] = names
+        else:
+            _table(doc, "reactions")[kind] = names
 
     return change

@@ -1,9 +1,12 @@
+import random
 import threading
 
 import pytest
+from helpers import free_port
 
 from reachy_signals.bridge import Bridge, make_server
 from reachy_signals.eventlog import EventLog
+from reachy_signals.reactor import Reactor
 from reachy_signals.watch import SettingsWatcher
 
 
@@ -42,6 +45,36 @@ def fake_daemon():
     try:
         yield fake, f"http://127.0.0.1:{server.server_address[1]}/api"
     finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+@pytest.fixture
+def live(fake_daemon, tmp_path, monkeypatch):
+    """Bridge + reactor + watcher thread, wired to the fake daemon like `serve` does."""
+    fake, url = fake_daemon
+    port = free_port()
+    cfg = tmp_path / "config.toml"
+    cfg.write_text(
+        f'# my comment\nenabled = true\n\n[bridge]\nport = {port}\ndaemon_url = "{url}"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("REACHY_SIGNALS_CONFIG", str(cfg))
+    watcher = SettingsWatcher(cfg, interval=0.1)
+    log = EventLog(tmp_path / "logs" / "events.jsonl")
+    reactor = Reactor(watcher.current, log, rng=random.Random(1))
+    bridge = Bridge(watcher, log, reactor)
+    server = make_server(bridge, port)
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05})
+    thread.start()
+    reactor.start()
+    watcher.start()
+    try:
+        yield fake, bridge, cfg
+    finally:
+        watcher.stop()
+        reactor.stop()
         server.shutdown()
         server.server_close()
         thread.join()

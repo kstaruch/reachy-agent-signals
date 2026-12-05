@@ -44,6 +44,7 @@ class Job:
     escalation: bool = False
     manual: bool = False  # `reachy-signals try`: no drop/pass, no blocked tracking
     missed: bool = False  # the `missed` reaction (presence), not an agent event
+    move: str | None = None  # `reachy-signals play`: this move, not a configured reaction
     on_done: Callable[[dict[str, Any]], None] | None = field(default=None, compare=False)
 
     @property
@@ -52,6 +53,8 @@ class Job:
 
     @property
     def kind(self) -> str:
+        if self.move:
+            return "preview"
         if self.missed:
             return "missed"
         return "escalation" if self.escalation else self.event.event
@@ -103,8 +106,10 @@ class Scheduler:
         escalation: bool = False,
         on_done: Callable[[dict[str, Any]], None] | None = None,
         missed: bool = False,
+        move: str | None = None,
     ) -> Job:
-        """Queue a `try`: plays like a real event but leaves session state alone."""
+        """Queue a `try` (or a `play` of one named ``move``): plays like a real event
+        but leaves session state alone."""
         job = Job(
             event=event,
             received=now,
@@ -112,6 +117,7 @@ class Scheduler:
             escalation=escalation,
             manual=True,
             missed=missed,
+            move=move,
             on_done=on_done,
         )
         self.pending.append(job)

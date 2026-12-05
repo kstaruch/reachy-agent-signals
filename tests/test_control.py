@@ -1,66 +1,13 @@
 """Control commands end to end: CLI → settings file / bridge → reactor → fake daemon."""
 
 import json
-import random
-import socket
-import threading
-import time
 
-import pytest
+from helpers import free_port, until
 
 from reachy_signals import policy
-from reachy_signals.bridge import Bridge, make_server
 from reachy_signals.cli import main
-from reachy_signals.eventlog import EventLog
 from reachy_signals.events import Event
-from reachy_signals.reactor import Reactor
 from reachy_signals.settings import load
-from reachy_signals.watch import SettingsWatcher
-
-
-def free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
-
-
-@pytest.fixture
-def live(fake_daemon, tmp_path, monkeypatch):
-    """Bridge + reactor + watcher thread, wired to the fake daemon like `serve` does."""
-    fake, url = fake_daemon
-    port = free_port()
-    cfg = tmp_path / "config.toml"
-    cfg.write_text(
-        f'# my comment\nenabled = true\n\n[bridge]\nport = {port}\ndaemon_url = "{url}"\n',
-        encoding="utf-8",
-    )
-    monkeypatch.setenv("REACHY_SIGNALS_CONFIG", str(cfg))
-    watcher = SettingsWatcher(cfg, interval=0.1)
-    log = EventLog(tmp_path / "logs" / "events.jsonl")
-    reactor = Reactor(watcher.current, log, rng=random.Random(1))
-    bridge = Bridge(watcher, log, reactor)
-    server = make_server(bridge, port)
-    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05})
-    thread.start()
-    reactor.start()
-    watcher.start()
-    try:
-        yield fake, bridge, cfg
-    finally:
-        watcher.stop()
-        reactor.stop()
-        server.shutdown()
-        server.server_close()
-        thread.join()
-
-
-def until(pred, timeout=3.0):
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if pred():
-            return True
-        time.sleep(0.02)
-    return False
 
 
 def test_off_on_reaches_running_bridge(live, capsys):
